@@ -13,7 +13,6 @@ modules:
         # Configure timezone
         ln -snf /usr/share/zoneinfo/Asia/Ho_Chi_Minh /etc/localtime
 
-        # Add Tailscale repo and install packages
         curl -fsSL \
           https://pkgs.tailscale.com/stable/fedora/tailscale.repo \
           -o /etc/yum.repos.d/tailscale.repo
@@ -28,18 +27,30 @@ modules:
 
         install -Dm755 /dev/stdin /usr/local/bin/lizi-bootc-update <<'EOF'
         #!/usr/bin/env bash
-        set -euo pipefail
+        set -uo pipefail
 
-        bootc upgrade
+        # Retry a few times in case network/registry is flaky
+        for i in 1 2 3; do
+            if bootc upgrade; then
+                echo "bootc upgrade OK (attempt $i)"
+                exit 0
+            fi
+            echo "bootc upgrade failed (attempt $i), retrying in 60s..."
+            sleep 60
+        done
+
+        echo "bootc upgrade failed after 3 attempts"
+        exit 1
         EOF
 
         install -Dm755 /dev/stdin /usr/local/bin/lizi-weekly-reboot <<'EOF'
         #!/usr/bin/env bash
-        set -euo pipefail
+        set -uo pipefail
 
-        # Wait (max 30 min) if the upgrade is still running
         for _ in $(seq 1 180); do
-            systemctl is-active --quiet lizi-bootc-update.service || break
+            state="$(systemctl show -P ActiveState lizi-bootc-update.service)"
+            [[ "$state" == "activating" ]] || break
+            echo "bootc upgrade still running, waiting..."
             sleep 10
         done
 
@@ -48,21 +59,22 @@ modules:
 
         install -Dm644 /dev/stdin /etc/systemd/system/lizi-bootc-update.service <<'EOF'
         [Unit]
-        Description=Weekly bootc upgrade
+        Description=Weekly bootc upgrade (stage only, applied on next reboot)
         Wants=network-online.target
         After=network-online.target
 
         [Service]
         Type=oneshot
         ExecStart=/usr/local/bin/lizi-bootc-update
+        TimeoutStartSec=30min
         EOF
 
         install -Dm644 /dev/stdin /etc/systemd/system/lizi-bootc-update.timer <<'EOF'
         [Unit]
-        Description=Weekly bootc upgrade (Mon 02:50)
+        Description=Weekly bootc upgrade (Mon 02:45)
 
         [Timer]
-        OnCalendar=Mon *-*-* 02:50:00
+        OnCalendar=Mon *-*-* 02:45:00 Asia/Ho_Chi_Minh
         Persistent=true
 
         [Install]
@@ -71,7 +83,7 @@ modules:
 
         install -Dm644 /dev/stdin /etc/systemd/system/lizi-reboot.service <<'EOF'
         [Unit]
-        Description=Weekly reboot
+        Description=Weekly reboot (applies staged bootc update)
 
         [Service]
         Type=oneshot
@@ -83,7 +95,7 @@ modules:
         Description=Weekly reboot (Mon 03:00)
 
         [Timer]
-        OnCalendar=Mon *-*-* 03:00:00
+        OnCalendar=Mon *-*-* 03:00:00 Asia/Ho_Chi_Minh
         Persistent=false
 
         [Install]
