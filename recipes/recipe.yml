@@ -17,15 +17,156 @@ modules:
           https://pkgs.tailscale.com/stable/fedora/tailscale.repo \
           -o /etc/yum.repos.d/tailscale.repo
 
-        dnf install -y moby-engine docker-compose tailscale fastfetch
+        dnf install -y moby-engine docker-compose tailscale fastfetch jq
         dnf clean all
+
+  # Tailscale self-update: the image copy is the fallback, newer versions live in /var
+  - type: script
+    snippets:
+      - |
+        set -eux
+
+        install -Dm755 /dev/stdin /usr/libexec/lizi-tailscale-wrapper <<'EOF'
+        #!/bin/bash
+        # Runs whichever is newer: the image's Tailscale or the one in /var
+        img=/usr/libexec/tailscale-image
+        cur=/var/lib/lizi-tailscale/current
+        bin="${0##*/}"
+        dir="$img"
+
+        if [[ -x "$cur/tailscale" && -x "$cur/tailscaled" ]]; then
+            iv="$(cat "$img/VERSION")"
+            cv="$(cat "$cur/VERSION")"
+            if [[ "$(printf '%s\n' "$iv" "$cv" | sort -V | tail -n1)" == "$cv" ]]; then
+                dir="$cur"
+            fi
+        fi
+
+        exec "$dir/$bin" "$@"
+        EOF
+
+        mkdir -p /usr/libexec/tailscale-image
+        tailscale version | head -n1 > /usr/libexec/tailscale-image/VERSION
+        for b in tailscale tailscaled; do
+            p="$(readlink -f "$(command -v "$b")")"
+            mv "$p" "/usr/libexec/tailscale-image/$b"
+            install -m755 /usr/libexec/lizi-tailscale-wrapper "$p"
+        done
+        rm /usr/libexec/lizi-tailscale-wrapper
+
+        install -Dm755 /dev/stdin /usr/libexec/lizi-tailscale-update <<'EOF'
+        #!/bin/bash
+        set -euo pipefail
+
+        root=/var/lib/lizi-tailscale
+        base=https://pkgs.tailscale.com/stable
+        get() { curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors "$@"; }
+        state() { timeout 10 tailscale status --json 2>/dev/null | jq -r .BackendState || true; }
+
+        case "$(uname -m)" in
+            x86_64) arch=amd64 ;;
+            aarch64) arch=arm64 ;;
+            *) echo "unsupported arch: $(uname -m)"; exit 1 ;;
+        esac
+
+        json="$(get "$base/?mode=json")"
+        new="$(jq -er .TarballsVersion <<<"$json")"
+        file="$(jq -er --arg a "$arch" '.Tarballs[$a]' <<<"$json")"
+        [[ "$new" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "bad version: $new"; exit 1; }
+
+        old="$(tailscale version | head -n1)"
+        if [[ "$(printf '%s\n' "$old" "$new" | sort -V | tail -n1)" == "$old" ]]; then
+            echo "Tailscale $old is up to date"
+            exit 0
+        fi
+        if [[ "$(cat "$root/failed" 2>/dev/null || true)" == "$new" ]]; then
+            echo "Tailscale $new failed before, waiting for the next release"
+            exit 0
+        fi
+
+        echo "Updating Tailscale $old -> $new"
+        install -d -m755 "$root"
+        tmp="$(mktemp -d "$root/.tmp.XXXXXX")"
+        trap 'rm -rf "$tmp"' EXIT
+
+        get "$base/$file" -o "$tmp/ts.tgz"
+        sum="$(get "$base/$file.sha256" | awk '{print $1}')"
+        echo "$sum  $tmp/ts.tgz" | sha256sum -c -
+        tar -xzf "$tmp/ts.tgz" -C "$tmp" --strip-components=1 --no-same-owner
+
+        rm -rf "${root:?}/$new"
+        install -d -m755 "$root/$new"
+        install -m755 "$tmp/tailscale" "$tmp/tailscaled" "$root/$new/"
+        echo "$new" > "$root/$new/VERSION"
+        chcon -t bin_t "$root/$new/tailscale" "$root/$new/tailscaled" || true
+        "$root/$new/tailscale" version >/dev/null
+
+        before="$(state)"
+        prev="$(readlink "$root/current" || true)"
+        ln -sfn "$new" "$root/current"
+
+        ok=0
+        if systemctl restart tailscaled.service; then
+            for _ in $(seq 1 30); do
+                now="$(state)"
+                if [[ -n "$now" && ( "$before" != Running || "$now" == Running ) ]]; then
+                    ok=1
+                    break
+                fi
+                sleep 2
+            done
+        fi
+
+        if [[ "$ok" != 1 ]]; then
+            echo "Tailscale $new did not come up, rolling back to $old"
+            echo "$new" > "$root/failed"
+            if [[ -n "$prev" ]]; then
+                ln -sfn "$prev" "$root/current"
+            else
+                rm -f "$root/current"
+            fi
+            systemctl reset-failed tailscaled.service || true
+            systemctl restart tailscaled.service
+            rm -rf "${root:?}/$new"
+            exit 1
+        fi
+
+        rm -f "$root/failed"
+        find "$root" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' ! -name "$new" -exec rm -rf {} +
+        echo "Tailscale is now $new"
+        EOF
+
+        install -Dm644 /dev/stdin /usr/lib/systemd/system/lizi-tailscale-update.service <<'EOF'
+        [Unit]
+        Description=Update Tailscale without rebuilding the image
+        Wants=network-online.target
+        After=network-online.target tailscaled.service
+
+        [Service]
+        Type=oneshot
+        ExecStart=/usr/libexec/lizi-tailscale-update
+        TimeoutStartSec=20min
+        EOF
+
+        install -Dm644 /dev/stdin /usr/lib/systemd/system/lizi-tailscale-update.timer <<'EOF'
+        [Unit]
+        Description=Daily Tailscale update (04:30)
+
+        [Timer]
+        OnCalendar=*-*-* 04:30:00 Asia/Ho_Chi_Minh
+        RandomizedDelaySec=10min
+        Persistent=true
+
+        [Install]
+        WantedBy=timers.target
+        EOF
 
   - type: script
     snippets:
       - |
         set -eux
 
-        install -Dm755 /dev/stdin /usr/local/bin/lizi-bootc-update <<'EOF'
+        install -Dm755 /dev/stdin /usr/libexec/lizi-bootc-update <<'EOF'
         #!/usr/bin/env bash
         set -uo pipefail
 
@@ -43,7 +184,7 @@ modules:
         exit 1
         EOF
 
-        install -Dm755 /dev/stdin /usr/local/bin/lizi-weekly-reboot <<'EOF'
+        install -Dm755 /dev/stdin /usr/libexec/lizi-weekly-reboot <<'EOF'
         #!/usr/bin/env bash
         set -uo pipefail
 
@@ -65,7 +206,7 @@ modules:
 
         [Service]
         Type=oneshot
-        ExecStart=/usr/local/bin/lizi-bootc-update
+        ExecStart=/usr/libexec/lizi-bootc-update
         TimeoutStartSec=30min
         EOF
 
@@ -87,7 +228,7 @@ modules:
 
         [Service]
         Type=oneshot
-        ExecStart=/usr/local/bin/lizi-weekly-reboot
+        ExecStart=/usr/libexec/lizi-weekly-reboot
         EOF
 
         install -Dm644 /dev/stdin /etc/systemd/system/lizi-reboot.timer <<'EOF'
@@ -107,6 +248,7 @@ modules:
       enabled:
         - docker.service
         - tailscaled.service
+        - lizi-tailscale-update.timer
         - lizi-bootc-update.timer
         - lizi-reboot.timer
       disabled:
